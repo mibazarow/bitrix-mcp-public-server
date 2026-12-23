@@ -4,12 +4,11 @@ import {
   searchDocChunks,
   clearDocChunks,
   loadEmbeddingsCache,
-  getDocChunkContents,
-  replaceDocChunk,
-  deleteDocChunk,
+  getDocChunkEmbeddingsByContent,
+  countDocChunks,
+  rewriteDocChunks,
   getMeta,
   setMeta,
-  chunkKey,
 } from "../liveapi/storage.js";
 import { CONFIG } from "../utils/config.js";
 
@@ -17,51 +16,75 @@ export function embeddingsSignature(): string {
   return `${CONFIG.embeddingModel}@${CONFIG.embeddingDim}`;
 }
 
+interface ChunkRow {
+  filePath: string;
+  chunkIndex: number;
+  content: string;
+  embedding: Buffer | null;
+}
+
 export async function indexAllDocs(
   onProgress?: (current: number, total: number, embedded: number) => void
 ): Promise<{ total: number; embedded: number; skipped: number; removed: number }> {
   const signature = embeddingsSignature();
   const storedSignature = getMeta("embeddings_signature");
-  let removed = 0;
 
   if (storedSignature !== signature) {
     clearDocChunks();
     setMeta("embeddings_signature", signature);
   }
 
-  const existing = storedSignature === signature ? getDocChunkContents() : new Map();
+  // Content-addressed reuse: an embedding is a pure function of chunk content,
+  // so it is reused regardless of file position, ordering or renames.
+  // (Upstream keyed chunks by GLOBAL array index — inserting any file shifted
+  // every later key and forced a near-full re-embed on each docs update.)
+  const reuseByContent: Map<string, Buffer> =
+    storedSignature === signature ? getDocChunkEmbeddingsByContent() : new Map();
+  const previousRowCount = storedSignature === signature ? countDocChunks() : 0;
+
   const chunks = getDocChunks();
-  const seen = new Set<string>();
+  const localCounters = new Map<string, number>();
+  const rows: ChunkRow[] = [];
   let embedded = 0;
+  let reused = 0;
 
   for (let i = 0; i < chunks.length; i++) {
     const chunk = chunks[i];
-    const key = chunkKey(chunk.filePath, i);
-    seen.add(key);
+    // File-local index: stable when other files are inserted or removed.
+    const chunkIndex = localCounters.get(chunk.filePath) ?? 0;
+    localCounters.set(chunk.filePath, chunkIndex + 1);
 
-    const previous = existing.get(key);
-    if (previous && previous.content === chunk.content && previous.hasEmbedding) {
-      onProgress?.(i + 1, chunks.length, embedded);
-      continue;
+    let embeddingBuf: Buffer | null = reuseByContent.get(chunk.content) ?? null;
+    if (embeddingBuf) {
+      reused++;
+    } else {
+      const embedding = await getEmbedding(chunk.content, "docs_passage");
+      embeddingBuf = embedding
+        ? Buffer.from(embedding.buffer, embedding.byteOffset, embedding.byteLength)
+        : null;
+      if (embeddingBuf) embedded++;
     }
 
-    const embedding = await getEmbedding(chunk.content, "docs_passage");
-    replaceDocChunk(chunk.filePath, i, chunk.content, embedding ? Buffer.from(embedding.buffer) : null);
-    embedded++;
+    rows.push({
+      filePath: chunk.filePath,
+      chunkIndex,
+      content: chunk.content,
+      embedding: embeddingBuf,
+    });
     onProgress?.(i + 1, chunks.length, embedded);
   }
 
-  for (const key of existing.keys()) {
-    if (seen.has(key)) continue;
-    const separator = key.indexOf("\u0000");
-    const filePath = key.slice(0, separator);
-    const chunkIndex = parseInt(key.slice(separator + 1), 10);
-    deleteDocChunk(filePath, chunkIndex);
-    removed++;
-  }
-
+  // Atomic full rewrite: the table either reflects this run completely or
+  // (on crash during the embedding phase) stays untouched.
+  rewriteDocChunks(rows);
   loadEmbeddingsCache();
-  return { total: chunks.length, embedded, skipped: chunks.length - embedded, removed };
+
+  return {
+    total: chunks.length,
+    embedded,
+    skipped: reused,
+    removed: Math.max(0, previousRowCount - reused),
+  };
 }
 
 export async function searchDocs(query: string, limit: number = 10): Promise<any[]> {
