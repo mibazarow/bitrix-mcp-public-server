@@ -439,6 +439,44 @@ export function chunkKey(filePath: string, chunkIndex: number): string {
   return filePath + "\u0000" + chunkIndex;
 }
 
+// --- Content-addressed docs indexing (DCP-1) ---
+// Reuse embeddings by chunk content, not by positional key.
+
+export function getDocChunkEmbeddingsByContent(): Map<string, Buffer> {
+  const rows = getDb().prepare(
+    "SELECT content, embedding FROM doc_chunks WHERE embedding IS NOT NULL"
+  ).all() as any[];
+  const map = new Map<string, Buffer>();
+  for (const row of rows) {
+    if (!map.has(row.content)) {
+      map.set(row.content, row.embedding);
+    }
+  }
+  return map;
+}
+
+export function countDocChunks(): number {
+  const row = getDb().prepare("SELECT COUNT(*) AS n FROM doc_chunks").get() as any;
+  return row ? row.n : 0;
+}
+
+export function rewriteDocChunks(
+  rows: { filePath: string; chunkIndex: number; content: string; embedding: Buffer | null }[]
+): void {
+  const db = getDb();
+  const tx = db.transaction((items: typeof rows) => {
+    db.prepare("DELETE FROM doc_chunks").run();
+    const ins = db.prepare(
+      "INSERT INTO doc_chunks (file_path, chunk_index, content, embedding) VALUES (?, ?, ?, ?)"
+    );
+    for (const item of items) {
+      ins.run(item.filePath, item.chunkIndex, item.content, item.embedding);
+    }
+  });
+  tx(rows);
+  invalidateEmbeddingsCache();
+}
+
 export function searchDocChunks(queryEmbedding: Float32Array, limit: number = 10): any[] {
   if (!embeddingsCache || embeddingsMetadata.length === 0) {
     return fallbackDiskSearch(queryEmbedding, limit);
