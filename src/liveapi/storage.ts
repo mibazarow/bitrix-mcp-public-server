@@ -385,43 +385,8 @@ export function getDocResource(docPath: string): string | null {
   } catch { return null; }
 }
 
-export function insertDocChunk(filePath: string, chunkIndex: number, content: string, embedding: Buffer | null): void {
-  getDb().prepare(
-    "INSERT INTO doc_chunks (file_path, chunk_index, content, embedding) VALUES (?, ?, ?, ?)"
-  ).run(filePath, chunkIndex, content, embedding);
-  invalidateEmbeddingsCache();
-}
-
 export function clearDocChunks(): void {
   getDb().prepare("DELETE FROM doc_chunks").run();
-  invalidateEmbeddingsCache();
-}
-
-export function getDocChunkContents(): Map<string, { content: string; hasEmbedding: boolean }> {
-  const rows = getDb().prepare(
-    "SELECT file_path, chunk_index, content, embedding IS NOT NULL AS has_embedding FROM doc_chunks"
-  ).all() as any[];
-  const map = new Map<string, { content: string; hasEmbedding: boolean }>();
-  for (const row of rows) {
-    map.set(chunkKey(row.file_path, row.chunk_index), {
-      content: row.content,
-      hasEmbedding: row.has_embedding === 1,
-    });
-  }
-  return map;
-}
-
-export function replaceDocChunk(filePath: string, chunkIndex: number, content: string, embedding: Buffer | null): void {
-  const db = getDb();
-  db.prepare("DELETE FROM doc_chunks WHERE file_path = ? AND chunk_index = ?").run(filePath, chunkIndex);
-  db.prepare(
-    "INSERT INTO doc_chunks (file_path, chunk_index, content, embedding) VALUES (?, ?, ?, ?)"
-  ).run(filePath, chunkIndex, content, embedding);
-  invalidateEmbeddingsCache();
-}
-
-export function deleteDocChunk(filePath: string, chunkIndex: number): void {
-  getDb().prepare("DELETE FROM doc_chunks WHERE file_path = ? AND chunk_index = ?").run(filePath, chunkIndex);
   invalidateEmbeddingsCache();
 }
 
@@ -433,10 +398,6 @@ export function getMeta(key: string): string | null {
 export function setMeta(key: string, value: string): void {
   getDb().prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
     .run(key, value);
-}
-
-export function chunkKey(filePath: string, chunkIndex: number): string {
-  return filePath + "\u0000" + chunkIndex;
 }
 
 // --- Content-addressed docs indexing (DCP-1) ---

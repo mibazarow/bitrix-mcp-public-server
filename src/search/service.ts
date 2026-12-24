@@ -25,7 +25,7 @@ interface ChunkRow {
 
 export async function indexAllDocs(
   onProgress?: (current: number, total: number, embedded: number) => void
-): Promise<{ total: number; embedded: number; skipped: number; removed: number }> {
+): Promise<{ total: number; embedded: number; skipped: number; removed: number; failed: number }> {
   const signature = embeddingsSignature();
   const storedSignature = getMeta("embeddings_signature");
 
@@ -47,6 +47,7 @@ export async function indexAllDocs(
   const rows: ChunkRow[] = [];
   let embedded = 0;
   let reused = 0;
+  let failed = 0;
 
   for (let i = 0; i < chunks.length; i++) {
     const chunk = chunks[i];
@@ -62,7 +63,18 @@ export async function indexAllDocs(
       embeddingBuf = embedding
         ? Buffer.from(embedding.buffer, embedding.byteOffset, embedding.byteLength)
         : null;
-      if (embeddingBuf) embedded++;
+      if (embeddingBuf) {
+        embedded++;
+        // Одинаковые чанки внутри одного прогона тоже не пересчитываем.
+        reuseByContent.set(chunk.content, embeddingBuf);
+      } else {
+        // Эмбеддинг не пришёл (служба недоступна или вернула ошибку).
+        // Чанк без вектора в поиске бесполезен: в таблицу его не пишем,
+        // а следующий прогон посчитает заново.
+        failed++;
+        onProgress?.(i + 1, chunks.length, embedded);
+        continue;
+      }
     }
 
     rows.push({
@@ -83,7 +95,8 @@ export async function indexAllDocs(
     total: chunks.length,
     embedded,
     skipped: reused,
-    removed: Math.max(0, previousRowCount - reused),
+    removed: Math.max(0, previousRowCount - rows.length),
+    failed,
   };
 }
 
