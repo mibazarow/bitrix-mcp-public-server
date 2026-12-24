@@ -1,6 +1,16 @@
 import { readdirSync, readFileSync, statSync, existsSync, mkdirSync } from "fs";
-import { join, relative, extname } from "path";
+import { join, relative, extname, resolve, sep } from "path";
 import { CONFIG } from "../utils/config.js";
+
+// Путь документа приходит от клиента, поэтому наружу из каталога документации
+// выйти нельзя: ни «../../etc/passwd», ни абсолютным путём.
+export function resolveDocPath(relPath: string): string | null {
+  if (!relPath || typeof relPath !== "string") return null;
+  const root = resolve(CONFIG.docsPath);
+  const full = resolve(root, relPath);
+  if (full !== root && !full.startsWith(root + sep)) return null;
+  return full;
+}
 
 export function ensureDocsDir(): void {
   if (!existsSync(CONFIG.docsPath)) {
@@ -27,8 +37,9 @@ export function getDocTree(dir: string = CONFIG.docsPath): any[] {
 }
 
 export function getDocContent(relPath: string): string | null {
-  const fullPath = join(CONFIG.docsPath, relPath);
-  if (!existsSync(fullPath) || !fullPath.endsWith(".md")) return null;
+  const fullPath = resolveDocPath(relPath);
+  if (!fullPath || !fullPath.endsWith(".md")) return null;
+  if (!existsSync(fullPath)) return null;
   return readFileSync(fullPath, "utf-8");
 }
 

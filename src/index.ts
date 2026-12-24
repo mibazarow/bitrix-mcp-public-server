@@ -5,7 +5,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema, ListResourcesRequestSche
 import { CONFIG } from "./utils/config.js";
 import { initDb, loadEmbeddingsCache } from "./liveapi/storage.js";
 import { toolDefinitions, handleToolCall } from "./liveapi/tools.js";
-import { resourceDefinitions, handleResourceRead } from "./docs/resources.js";
+import { getResourceDefinitions, handleResourceRead } from "./docs/resources.js";
 import { indexAllModules, indexAllComponents } from "./liveapi/indexer.js";
 import { searchDocs, indexAllDocs, embeddingsSignature } from "./search/service.js";
 import { initAnalytics, recordEvent, getStats, getTodayUsage, type Stats } from "./analytics.js";
@@ -58,7 +58,9 @@ function createServer(): Server {
   });
 
   server.setRequestHandler(ListResourcesRequestSchema, async () => ({
-    resources: resourceDefinitions,
+    // Список обновляется по TTL (минута): закешированный на старте процесса
+    // не видел бы документации, подтянутой ночным git pull.
+    resources: getResourceDefinitions(),
   }));
 
   server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
@@ -69,7 +71,25 @@ function createServer(): Server {
 }
 
 // Session-aware MCP endpoint — stateful sessions cached, stateless per-request
-const sessions = new Map<string, { server: Server; transport: StreamableHTTPServerTransport }>();
+interface CachedSession {
+  server: Server;
+  transport: StreamableHTTPServerTransport;
+  lastUsed: number;
+}
+const sessions = new Map<string, CachedSession>();
+
+// Клиенты, которые отключаются без MCP-шного DELETE, иначе копили бы сессии
+// до перезапуска процесса: закрываем по простою.
+const SESSION_IDLE_MS = 6 * 60 * 60 * 1000;
+setInterval(() => {
+  const now = Date.now();
+  for (const [sid, s] of sessions) {
+    if (now - s.lastUsed < SESSION_IDLE_MS) continue;
+    sessions.delete(sid);
+    Promise.resolve(s.transport.close()).catch(() => {});
+    logger.info({ sessionId: sid }, "Idle session closed");
+  }
+}, 10 * 60 * 1000).unref();
 
 function clientIp(req: express.Request): string | null {
   const xReal = req.headers["x-real-ip"];
@@ -203,7 +223,6 @@ async function handleMcpRequest(req: express.Request, res: express.Response) {
 
     let transport: StreamableHTTPServerTransport;
     let server: Server;
-    let isNew = false;
 
     if (isStateless) {
       transport = new StreamableHTTPServerTransport({
@@ -214,6 +233,7 @@ async function handleMcpRequest(req: express.Request, res: express.Response) {
       await server.connect(transport);
     } else if (sessions.has(sid)) {
       const cached = sessions.get(sid)!;
+      cached.lastUsed = Date.now();
       transport = cached.transport;
       server = cached.server;
     } else {
@@ -223,8 +243,15 @@ async function handleMcpRequest(req: express.Request, res: express.Response) {
       });
       server = createServer();
       await server.connect(transport);
-      sessions.set(sid, { server, transport });
-      isNew = true;
+      sessions.set(sid, { server, transport, lastUsed: Date.now() });
+      // Клиент сам закрыл сессию (DELETE) — убираем её из кэша сразу.
+      // server.connect() уже навесил свой onclose, поэтому не затираем, а
+      // добавляемся к нему.
+      const prevOnClose = transport.onclose;
+      transport.onclose = () => {
+        prevOnClose?.();
+        sessions.delete(sid);
+      };
       logger.info({ sessionId: sid }, "Stateful session created");
 
       // Auto-initialize if the client skipped initialize
@@ -290,7 +317,27 @@ app.get("/health", (req, res) => {
 let isIndexing = false;
 let indexingProgress = "";
 
+// Админские ручки (переиндексация) запускаются только с самой машины (cron,
+// localhost) или с токеном ADMIN_TOKEN. Через nginx (bxmcp.camouf.ru) проброшен
+// весь «/», и nginx выставляет X-Real-IP/X-Forwarded-For — по их наличию
+// отличаем внешний запрос от локального.
+function adminAllowed(req: express.Request): boolean {
+  const token = process.env.ADMIN_TOKEN;
+  if (token) {
+    const provided = (req.query.token as string) || (req.headers["x-admin-token"] as string);
+    if (provided === token) return true;
+  }
+  return !req.headers["x-real-ip"] && !req.headers["x-forwarded-for"];
+}
+
+function denyAdmin(req: express.Request, res: express.Response): boolean {
+  if (adminAllowed(req)) return false;
+  res.status(403).json({ status: "forbidden", error: "admin endpoints are local-only (set ADMIN_TOKEN to allow remotely)" });
+  return true;
+}
+
 app.post("/admin/reindex", async (req, res) => {
+  if (denyAdmin(req, res)) return;
   if (isIndexing) {
     res.json({ status: "busy", progress: indexingProgress });
     return;
@@ -315,6 +362,7 @@ app.post("/admin/reindex", async (req, res) => {
 });
 
 app.post("/admin/reindex-components", async (req, res) => {
+  if (denyAdmin(req, res)) return;
   if (isIndexing) {
     res.json({ status: "busy", progress: indexingProgress });
     return;
@@ -337,6 +385,7 @@ app.post("/admin/reindex-components", async (req, res) => {
 });
 
 app.post("/admin/reindex-docs", async (req, res) => {
+  if (denyAdmin(req, res)) return;
   if (isIndexing) {
     res.json({ status: "busy", progress: indexingProgress });
     return;

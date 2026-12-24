@@ -1,6 +1,6 @@
 import { getDocTree, getDocContent, listMdFiles } from "./service.js";
 
-function buildResourceDefinitions(): { uri: string; name: string; description: string; mimeType: string }[] {
+export function buildResourceDefinitions(): { uri: string; name: string; description: string; mimeType: string }[] {
   const resources = [
     {
       uri: "bx-docs://list",
@@ -21,7 +21,23 @@ function buildResourceDefinitions(): { uri: string; name: string; description: s
   return resources;
 }
 
-export const resourceDefinitions = buildResourceDefinitions();
+// Список ресурсов пересобирается не чаще раза в минуту: обход всего дерева
+// документации (~3 тыс. файлов) на каждый запрос слишком дорог, а после
+// ночного git pull список должен быть свежим без перезапуска сервера.
+// Раньше он строился один раз при импорте модуля — и застревал на состоянии
+// на момент старта процесса.
+let cachedDefinitions: ReturnType<typeof buildResourceDefinitions> | null = null;
+let cachedAt = 0;
+const DEFS_TTL_MS = 60_000;
+
+export function getResourceDefinitions(): ReturnType<typeof buildResourceDefinitions> {
+  const now = Date.now();
+  if (!cachedDefinitions || now - cachedAt > DEFS_TTL_MS) {
+    cachedDefinitions = buildResourceDefinitions();
+    cachedAt = now;
+  }
+  return cachedDefinitions;
+}
 
 export function handleResourceRead(uri: string): { contents: { uri: string; mimeType: string; text: string }[] } {
   if (uri === "bx-docs://list") {

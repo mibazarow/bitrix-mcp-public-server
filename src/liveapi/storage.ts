@@ -2,6 +2,7 @@ import Database from "better-sqlite3";
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { CONFIG } from "../utils/config.js";
+import { resolveDocPath } from "../docs/service.js";
 import type { ParsedFunction, ParsedClass, ParsedEvent, ParsedConstant, FunctionUsage } from "../utils/php-parser.js";
 
 let db: Database.Database;
@@ -379,8 +380,8 @@ export function getAllEventHandlers(): any[] {
 
 export function getDocResource(docPath: string): string | null {
   try {
-    const fullPath = join(CONFIG.docsPath, docPath);
-    if (!existsSync(fullPath)) return null;
+    const fullPath = resolveDocPath(docPath);
+    if (!fullPath || !existsSync(fullPath)) return null;
     return readFileSync(fullPath, "utf-8");
   } catch { return null; }
 }

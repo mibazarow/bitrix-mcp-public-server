@@ -1,5 +1,5 @@
 import { getDocChunks } from "../docs/service.js";
-import { getEmbedding } from "./embeddings.js";
+import { getEmbedding, getEmbeddings, EMBEDDING_BATCH_SIZE } from "./embeddings.js";
 import {
   searchDocChunks,
   clearDocChunks,
@@ -20,7 +20,7 @@ interface ChunkRow {
   filePath: string;
   chunkIndex: number;
   content: string;
-  embedding: Buffer | null;
+  embedding: Buffer;
 }
 
 export async function indexAllDocs(
@@ -43,48 +43,71 @@ export async function indexAllDocs(
   const previousRowCount = storedSignature === signature ? countDocChunks() : 0;
 
   const chunks = getDocChunks();
+
+  // File-local chunk index: stable when other files are inserted or removed.
+  // Заодно собираем список текстов, которых нет в прошлом снимке.
   const localCounters = new Map<string, number>();
-  const rows: ChunkRow[] = [];
-  let embedded = 0;
-  let reused = 0;
-  let failed = 0;
+  const chunkIndexes: number[] = new Array(chunks.length);
+  // Сколько чанков приходится на каждый уникальный текст: нужно и для
+  // прогресса (он в чанках, а эмбеддинги считаются по текстам), и для счётчика
+  // переиспользованных.
+  const usageByContent = new Map<string, number>();
+  let skipped = 0;
 
   for (let i = 0; i < chunks.length; i++) {
     const chunk = chunks[i];
-    // File-local index: stable when other files are inserted or removed.
     const chunkIndex = localCounters.get(chunk.filePath) ?? 0;
     localCounters.set(chunk.filePath, chunkIndex + 1);
+    chunkIndexes[i] = chunkIndex;
 
-    let embeddingBuf: Buffer | null = reuseByContent.get(chunk.content) ?? null;
-    if (embeddingBuf) {
-      reused++;
-    } else {
-      const embedding = await getEmbedding(chunk.content, "docs_passage");
-      embeddingBuf = embedding
-        ? Buffer.from(embedding.buffer, embedding.byteOffset, embedding.byteLength)
-        : null;
-      if (embeddingBuf) {
-        embedded++;
-        // Одинаковые чанки внутри одного прогона тоже не пересчитываем.
-        reuseByContent.set(chunk.content, embeddingBuf);
-      } else {
-        // Эмбеддинг не пришёл (служба недоступна или вернула ошибку).
-        // Чанк без вектора в поиске бесполезен: в таблицу его не пишем,
-        // а следующий прогон посчитает заново.
-        failed++;
-        onProgress?.(i + 1, chunks.length, embedded);
+    usageByContent.set(chunk.content, (usageByContent.get(chunk.content) ?? 0) + 1);
+    if (reuseByContent.has(chunk.content)) {
+      skipped++;
+    }
+  }
+
+  const missing = [...usageByContent.keys()].filter((content) => !reuseByContent.has(content));
+
+  // Свежие эмбеддинги считаем пачками по 32 текста одним /embed/batch:
+  // поштучно на 23k чанках это часы, пачками — десятки минут.
+  let embedded = 0;
+  let failed = 0;
+  let covered = skipped;
+  for (let i = 0; i < missing.length; i += EMBEDDING_BATCH_SIZE) {
+    const batch = missing.slice(i, i + EMBEDDING_BATCH_SIZE);
+    const fresh = await getEmbeddings(batch, "docs_passage");
+    for (let j = 0; j < batch.length; j++) {
+      const vector = fresh[j];
+      if (!vector) {
+        failed += usageByContent.get(batch[j]) ?? 1;
         continue;
       }
+      reuseByContent.set(
+        batch[j],
+        Buffer.from(vector.buffer, vector.byteOffset, vector.byteLength)
+      );
+      embedded++;
+      covered += usageByContent.get(batch[j]) ?? 1;
     }
-
-    rows.push({
-      filePath: chunk.filePath,
-      chunkIndex,
-      content: chunk.content,
-      embedding: embeddingBuf,
-    });
-    onProgress?.(i + 1, chunks.length, embedded);
+    onProgress?.(Math.min(covered, chunks.length), chunks.length, embedded);
   }
+
+  // Сборка строк для таблицы. Чанк без вектора не пишем: в поиске он всё
+  // равно не участвует, а следующий прогон посчитает его заново.
+  const rows: ChunkRow[] = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    const embedding = reuseByContent.get(chunk.content);
+    if (embedding) {
+      rows.push({
+        filePath: chunk.filePath,
+        chunkIndex: chunkIndexes[i],
+        content: chunk.content,
+        embedding,
+      });
+    }
+  }
+  onProgress?.(chunks.length, chunks.length, embedded);
 
   // Atomic full rewrite: the table either reflects this run completely or
   // (on crash during the embedding phase) stays untouched.
@@ -94,7 +117,7 @@ export async function indexAllDocs(
   return {
     total: chunks.length,
     embedded,
-    skipped: reused,
+    skipped,
     removed: Math.max(0, previousRowCount - rows.length),
     failed,
   };
